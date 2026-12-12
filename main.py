@@ -284,3 +284,28 @@ def create_web_app() -> web.Application:
 
 async def main():
     startup_msg = (
+        "👋 <b>OKX Monitor v2 uruchomiony</b>\n"
+        "• Skorygowany odpływ TVL (-5% / 6 h, -10% / 24 h)\n"
+        "• Rozjazd BTC OKX vs Coinbase (>0,4% przez >10 min)\n"
+        "• Status systemu OKX\n"
+        "• Cisza monitoringu (>15 min)\n\n"
+        "Ciche raporty: co 2 godziny (czas PL)."
+    )
+    await send_telegram(startup_msg, silent=True)
+
+    port = int(os.environ.get("PORT", 8080))
+    app = create_web_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info(f"Web server started on port {port}")
+
+    await monitor_loop()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Bot stopped.")
