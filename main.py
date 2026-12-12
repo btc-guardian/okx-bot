@@ -31,25 +31,14 @@ BTC_SPREAD_ALERT_PCT = 0.50
 MEMPOOL_FEE_ALERT_SAT = 80
 RESERVE_6H_DROP_PCT = 5.0
 
-# Hours in Europe/Warsaw time at which daily status reports are sent.
 REPORT_HOURS = {8, 20}
 WARSAW_TZ = zoneinfo.ZoneInfo("Europe/Warsaw")
 
-# --- State --------------------------------------------------------------------
-
 RESERVE_HISTORY: dict[str, float] = {}
 RESERVE_SERIES: dict[str, list[tuple[float, float]]] = {}
-
-# Keys of alerts already sent - prevents re-sending the same alert every 2 min.
 SENT_ALERT_KEYS: set[str] = set()
-
-# Cooldown timestamps for repeating market/network alerts.
 ALERT_COOLDOWNS: dict[str, float] = {}
-
-# Track which report hours have already been sent today.
 SENT_REPORT_HOURS: set[tuple[datetime.date, int]] = set()
-
-# Titles containing any of these substrings are silently ignored (case-insensitive).
 IGNORE_TITLES = []
 
 
@@ -63,7 +52,6 @@ def can_send_cooled_alert(key: str, cooldown_sec: int = 1800) -> bool:
 
 
 async def send_telegram(text: str, silent: bool = True) -> bool:
-    """Send a message to Telegram. Defaults to silent notifications."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log.warning("Telegram token or chat ID not set. Message skipped.")
         return False
@@ -90,7 +78,6 @@ async def send_telegram(text: str, silent: bool = True) -> bool:
 
 
 async def check_okx_status(session: aiohttp.ClientSession) -> list[str]:
-    """Fetch system status from OKX API and return alert messages for ongoing/scheduled maintenance."""
     alerts = []
     try:
         async with session.get(OKX_STATUS_URL, timeout=10) as resp:
@@ -145,7 +132,6 @@ async def check_okx_status(session: aiohttp.ClientSession) -> list[str]:
 
 
 async def check_defillama_reserves(session: aiohttp.ClientSession) -> list[str]:
-    """Fetch OKX reserve data from DefiLlama and check for drops (>5%)."""
     alerts = []
     try:
         async with session.get(DEFILLAMA_URL, timeout=15) as resp:
@@ -214,7 +200,6 @@ async def check_defillama_reserves(session: aiohttp.ClientSession) -> list[str]:
 
 
 async def check_btc_spread(session: aiohttp.ClientSession) -> list[str]:
-    """Compare BTC price on OKX vs Coinbase to spot withdrawal friction."""
     alerts = []
     try:
         async with session.get(OKX_BTC_TICKER_URL, timeout=10) as r_okx:
@@ -246,9 +231,32 @@ async def check_btc_spread(session: aiohttp.ClientSession) -> list[str]:
 
 
 async def check_btc_mempool(session: aiohttp.ClientSession) -> list[str]:
-    """Check Bitcoin network congestion via mempool.space."""
     alerts = []
     try:
         async with session.get(MEMPOOL_FEES_URL, timeout=10) as resp:
             if resp.status != 200:
                 return alerts
+            data = await resp.json()
+            fastest = int(data.get("fastestFee", 0))
+            if fastest >= MEMPOOL_FEE_ALERT_SAT and can_send_cooled_alert("btc_mempool", 3600):
+                alerts.append(
+                    f"⚠️ <b>Korek w sieci Bitcoin: {fastest} sat/vB</b>\n"
+                    f"Wypłata BTC może być droższa i wolniejsza."
+                )
+    except Exception as e:
+        log.error(f"Error checking BTC mempool: {e}")
+
+    return alerts
+
+
+async def monitor_loop():
+    log.info("Starting OKX & Reserve monitoring loop...")
+
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                now_warsaw = datetime.datetime.now(WARSAW_TZ)
+
+                for alert in await check_okx_status(session):
+                    await send_telegram(alert, silent=False)
+
