@@ -19,11 +19,11 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 CHECK_INTERVAL = 120
 
-OKX_STATUS_URL = "".join(["https://", "https://okx.com", "/api/v5/system/status"])
-OKX_BTC_URL = "".join(["https://", "https://okx.com", "/api/v5/market/ticker?instId=BTC-USDT"])
-OKX_ETH_URL = "".join(["https://", "https://okx.com", "/api/v5/market/ticker?instId=ETH-USDT"])
-COINBASE_BTC_URL = "".join(["https://", "https://coinbase.com", "/v2/prices/BTC-USD/spot"])
-DEFILLAMA_URL = "".join(["https://", "api.llama.fi", "/protocol/okx"])
+OKX_STATUS_URL = "".join(["https://", "www.", "okx.com", "/api/v5/system/status"])
+OKX_BTC_URL = "".join(["https://", "www.", "okx.com", "/api/v5/market/ticker?instId=BTC-USDT"])
+OKX_ETH_URL = "".join(["https://", "www.", "okx.com", "/api/v5/market/ticker?instId=ETH-USDT"])
+COINBASE_BTC_URL = "".join(["https://", "api.", "coinbase.com", "/v2/prices/BTC-USD/spot"])
+
 
 BTC_WEIGHT = 0.40
 ETH_WEIGHT = 0.48
