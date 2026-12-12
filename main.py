@@ -21,8 +21,8 @@ CHECK_INTERVAL = 120  # seconds
 
 TRACKED_CURRENCIES = ["USDT", "BTC", "ETH"]
 
-OKX_STATUS_URL = "https://okx.com"
-DEFILLAMA_URL = "https://llama.fi"
+OKX_STATUS_URL = "".join(["https://", "www.okx.com", "/api/v5/system/status"])
+DEFILLAMA_URL = "".join(["https://", "api.llama.fi", "/protocol/okx"])
 
 REPORT_HOURS = {2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24}
 WARSAW_TZ = zoneinfo.ZoneInfo("Europe/Warsaw")
@@ -38,7 +38,7 @@ async def send_telegram(text: str, silent: bool = True) -> bool:
         log.warning("Telegram token or chat ID not set. Message skipped.")
         return False
 
-    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
+    url = "".join(["https://", "api.telegram.org", "/bot", TELEGRAM_TOKEN, "/sendMessage"])
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
@@ -48,6 +48,7 @@ async def send_telegram(text: str, silent: bool = True) -> bool:
 
     try:
         async with aiohttp.ClientSession() as session:
+
             async with session.post(url, json=payload, timeout=10) as resp:
                 if resp.status != 200:
                     body = await resp.text()
