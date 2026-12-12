@@ -17,25 +17,45 @@ log = logging.getLogger(__name__)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-CHECK_INTERVAL = 120  # seconds
+CHECK_INTERVAL = 120
 
-TRACKED_CURRENCIES = ["USDT", "BTC", "ETH"]
-
-OKX_STATUS_URL = "".join(["https://", "www.okx.com", "/api/v5/system/status"])
+OKX_STATUS_URL = "".join(["https://", "https://okx.com", "/api/v5/system/status"])
+OKX_BTC_URL = "".join(["https://", "https://okx.com", "/api/v5/market/ticker?instId=BTC-USDT"])
+OKX_ETH_URL = "".join(["https://", "https://okx.com", "/api/v5/market/ticker?instId=ETH-USDT"])
+COINBASE_BTC_URL = "".join(["https://", "https://coinbase.com", "/v2/prices/BTC-USD/spot"])
 DEFILLAMA_URL = "".join(["https://", "api.llama.fi", "/protocol/okx"])
 
-REPORT_HOURS = {2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24}
-WARSAW_TZ = zoneinfo.ZoneInfo("Europe/Warsaw")
+BTC_WEIGHT = 0.40
+ETH_WEIGHT = 0.48
+FLOW_6H_PCT = -5.0
+FLOW_24H_PCT = -10.0
+SPREAD_PCT = 0.40
+SPREAD_PERSIST_SEC = 600
+STALE_SEC = 900
 
-RESERVE_HISTORY: dict[str, float] = {}
-SENT_ALERT_KEYS: set[str] = set()
-SENT_REPORT_HOURS: set[tuple[datetime.date, int]] = set()
+REPORT_HOURS = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22}
+WARSAW_TZ = zoneinfo.ZoneInfo("Europe/Warsaw")
 IGNORE_TITLES = []
+
+TVL_SAMPLES: list[tuple[float, float, float, float]] = []
+SENT_ALERT_KEYS: set[str] = set()
+ALERT_COOLDOWNS: dict[str, float] = {}
+SENT_REPORT_HOURS: set[tuple[datetime.date, int]] = set()
+SPREAD_START_TS: float | None = None
+LAST_OK_TS: dict[str, float] = {}
+
+
+def cooled(key: str, sec: int = 1800) -> bool:
+    now = time.time()
+    if now - ALERT_COOLDOWNS.get(key, 0.0) >= sec:
+        ALERT_COOLDOWNS[key] = now
+        return True
+    return False
 
 
 async def send_telegram(text: str, silent: bool = True) -> bool:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log.warning("Telegram token or chat ID not set. Message skipped.")
+        log.warning("Telegram token or chat ID not set.")
         return False
 
     url = "".join(["https://", "api.telegram.org", "/bot", TELEGRAM_TOKEN, "/sendMessage"])
@@ -45,18 +65,12 @@ async def send_telegram(text: str, silent: bool = True) -> bool:
         "parse_mode": "HTML",
         "disable_notification": silent,
     }
-
     try:
         async with aiohttp.ClientSession() as session:
-
             async with session.post(url, json=payload, timeout=10) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    log.error(f"Telegram API error {resp.status}: {body}")
-                    return False
-                return True
+                return resp.status == 200
     except Exception as e:
-        log.error(f"Failed to send Telegram message: {e}")
+        log.error(f"Telegram send error: {e}")
         return False
 
 
@@ -65,22 +79,15 @@ async def check_okx_status(session: aiohttp.ClientSession) -> list[str]:
     try:
         async with session.get(OKX_STATUS_URL, timeout=10) as resp:
             if resp.status != 200:
-                log.error(f"OKX status API returned HTTP {resp.status}")
-                key = f"okx_http_{resp.status}"
-                if key not in SENT_ALERT_KEYS:
-                    alerts.append(f"🚨 OKX API niedostępne: HTTP {resp.status}")
-                    SENT_ALERT_KEYS.add(key)
                 return alerts
-
             data = await resp.json()
             if data.get("code") != "0":
-                log.error(f"OKX status API error code: {data.get('code')}")
                 return alerts
 
-            items = data.get("data", [])
+            LAST_OK_TS["status"] = time.time()
             current_keys = set()
 
-            for item in items:
+            for item in data.get("data", []):
                 title = item.get("title", "")
                 state = item.get("state", "")
                 service_type = item.get("serviceType", "")
@@ -91,117 +98,171 @@ async def check_okx_status(session: aiohttp.ClientSession) -> list[str]:
                     continue
 
                 if state in ("ongoing", "scheduled"):
-                    alert_key = f"okx_maint_{title}_{sched_beg}"
-                    current_keys.add(alert_key)
-
-                    if alert_key not in SENT_ALERT_KEYS:
-                        msg = (
-                            f"🚨 <b>OKX maintenance: {title}</b> (stan: {state})\n"
+                    key = f"okx_maint_{title}_{sched_beg}"
+                    current_keys.add(key)
+                    if key not in SENT_ALERT_KEYS:
+                        alerts.append(
+                            f"🚨 <b>OKX status: {title}</b> ({state})\n"
                             f"Usługa: {service_type}\n"
                             f"Czas: {sched_beg} - {sched_end}"
                         )
-                        alerts.append(msg)
-                        SENT_ALERT_KEYS.add(alert_key)
+                        SENT_ALERT_KEYS.add(key)
 
-            keys_to_remove = {
-                k for k in SENT_ALERT_KEYS if k.startswith("okx_maint_") and k not in current_keys
-            }
-            SENT_ALERT_KEYS.difference_update(keys_to_remove)
-
+            stale_keys = {k for k in SENT_ALERT_KEYS if k.startswith("okx_maint_") and k not in current_keys}
+            SENT_ALERT_KEYS.difference_update(stale_keys)
     except Exception as e:
-        log.error(f"Error checking OKX status: {e}")
+        log.error(f"OKX status error: {e}")
 
     return alerts
 
 
-async def check_defillama_reserves(session: aiohttp.ClientSession) -> list[str]:
+async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
+    try:
+        async with session.get(OKX_BTC_URL, timeout=10) as r1:
+            if r1.status != 200:
+                return None
+            okx_btc = float((await r1.json())["data"][0]["last"])
+
+        async with session.get(OKX_ETH_URL, timeout=10) as r2:
+            if r2.status != 200:
+                return None
+            okx_eth = float((await r2.json())["data"][0]["last"])
+
+        async with session.get(COINBASE_BTC_URL, timeout=10) as r3:
+            if r3.status != 200:
+                return None
+            cb_btc = float((await r3.json())["data"]["amount"])
+
+        LAST_OK_TS["prices"] = time.time()
+        return okx_btc, okx_eth, cb_btc
+    except Exception as e:
+        log.error(f"Price fetch error: {e}")
+        return None
+
+
+def check_spread(okx_btc: float, cb_btc: float) -> list[str]:
+    global SPREAD_START_TS
+    alerts = []
+    if cb_btc <= 0:
+        return alerts
+
+    now = time.time()
+    diff_pct = ((okx_btc - cb_btc) / cb_btc) * 100.0
+
+    if abs(diff_pct) >= SPREAD_PCT:
+        if SPREAD_START_TS is None:
+            SPREAD_START_TS = now
+        elif now - SPREAD_START_TS >= SPREAD_PERSIST_SEC and cooled("btc_spread", 1800):
+            mins = int((now - SPREAD_START_TS) // 60)
+            alerts.append(
+                f"⚠️ <b>Rozjazd BTC utrzymuje się {mins} min: {diff_pct:+.2f}%</b>\n"
+                f"OKX: {okx_btc:,.0f} USD | Coinbase: {cb_btc:,.0f} USD"
+            )
+    else:
+        SPREAD_START_TS = None
+
+    return alerts
+
+
+def adjusted_flow_pct(old: tuple[float, float, float, float], new: tuple[float, float, float, float]) -> float:
+    _, tvl0, btc0, eth0 = old
+    _, tvl1, btc1, eth1 = new
+    raw = (tvl1 - tvl0) / tvl0
+    market = BTC_WEIGHT * ((btc1 - btc0) / btc0) + ETH_WEIGHT * ((eth1 - eth0) / eth0)
+    return (raw - market) * 100.0
+
+
+async def check_adjusted_tvl(session: aiohttp.ClientSession, okx_btc: float, okx_eth: float) -> list[str]:
     alerts = []
     try:
         async with session.get(DEFILLAMA_URL, timeout=15) as resp:
             if resp.status != 200:
-                log.error(f"DefiLlama API returned HTTP {resp.status}")
+                return alerts
+            data = await resp.json()
+            series = data.get("tvl", [])
+            if not series:
                 return alerts
 
-            data = await resp.json()
-            tokens = data.get("currentChainBalances", {})
-            token_data = data.get("tokens", [])
-            current_balances: dict[str, float] = {}
+            tvl_usd = float(series[-1]["totalLiquidityUSD"])
+            if tvl_usd <= 0:
+                return alerts
 
-            if isinstance(token_data, list):
-                for entry in token_data:
-                    date_tokens = entry.get("tokens", {})
-                    for symbol, amount in date_tokens.items():
-                        symbol_upper = symbol.upper()
-                        if symbol_upper in TRACKED_CURRENCIES:
-                            current_balances[symbol_upper] = float(amount)
+            now = time.time()
+            LAST_OK_TS["tvl"] = now
+            sample = (now, tvl_usd, okx_btc, okx_eth)
+            TVL_SAMPLES.append(sample)
+            TVL_SAMPLES[:] = [s for s in TVL_SAMPLES if now - s[0] <= 25 * 3600]
 
-            if not current_balances and isinstance(tokens, dict):
-                for chain, chain_tokens in tokens.items():
-                    if isinstance(chain_tokens, dict):
-                        for symbol, amount in chain_tokens.items():
-                            symbol_upper = symbol.upper()
-                            if symbol_upper in TRACKED_CURRENCIES:
-                                current_balances[symbol_upper] = (
-                                    current_balances.get(symbol_upper, 0.0) + float(amount)
-                                )
+            ref_6h = next((s for s in TVL_SAMPLES if now - s[0] >= 6 * 3600), None)
+            if ref_6h:
+                flow_6h = adjusted_flow_pct(ref_6h, sample)
+                if flow_6h <= FLOW_6H_PCT and cooled("tvl_6h", 3600):
+                    alerts.append(
+                        f"⚠️ <b>Skorygowany odpływ TVL (6 h): {flow_6h:.2f}%</b>\n"
+                        f"TVL teraz: {tvl_usd / 1e9:.2f} mld USD"
+                    )
 
-            for symbol, current_val in current_balances.items():
-                if symbol in RESERVE_HISTORY:
-                    prev_val = RESERVE_HISTORY[symbol]
-                    if prev_val > 0:
-                        pct_change = ((current_val - prev_val) / prev_val) * 100
-                        if pct_change <= -5.0:
-                            alert_key = f"reserve_drop_{symbol}_{datetime.datetime.now().strftime('%Y%m%d_%H')}"
-                            if alert_key not in SENT_ALERT_KEYS:
-                                msg = (
-                                    f"⚠️ <b>ALERT REZERW: Spadek {symbol} o {abs(pct_change):.1f}%!</b>\n"
-                                    f"Poprzednio: {prev_val:,.2f} -> Teraz: {current_val:,.2f}"
-                                )
-                                alerts.append(msg)
-                                SENT_ALERT_KEYS.add(alert_key)
-
-                RESERVE_HISTORY[symbol] = current_val
-
+            ref_24h = TVL_SAMPLES[0]
+            if now - ref_24h[0] >= 20 * 3600:
+                flow_24h = adjusted_flow_pct(ref_24h, sample)
+                if flow_24h <= FLOW_24H_PCT and cooled("tvl_24h", 7200):
+                    alerts.append(
+                        f"🚨 <b>Skorygowany odpływ TVL (24 h): {flow_24h:.2f}%</b>\n"
+                        f"TVL teraz: {tvl_usd / 1e9:.2f} mld USD"
+                    )
     except Exception as e:
-        log.error(f"Error checking DefiLlama reserves: {e}")
+        log.error(f"TVL check error: {e}")
 
     return alerts
 
 
+def check_silence() -> list[str]:
+    alerts = []
+    now = time.time()
+    for name, last_ts in LAST_OK_TS.items():
+        age = now - last_ts
+        if age >= STALE_SEC and cooled(f"stale_{name}", 1800):
+            mins = int(age // 60)
+            alerts.append(f"⚠️ <b>Cisza źródła „{name}” przez {mins} min</b>")
+    return alerts
+
+
 async def monitor_loop():
-    log.info("Starting OKX & Reserve monitoring loop...")
+    now_init = time.time()
+    for name in ("status", "prices", "tvl"):
+        LAST_OK_TS[name] = now_init
 
     async with aiohttp.ClientSession() as session:
         while True:
             try:
                 now_warsaw = datetime.datetime.now(WARSAW_TZ)
 
-                okx_alerts = await check_okx_status(session)
-                for alert in okx_alerts:
+                for alert in await check_okx_status(session):
                     await send_telegram(alert, silent=False)
 
-                llama_alerts = await check_defillama_reserves(session)
-                for alert in llama_alerts:
+                prices = await fetch_prices(session)
+                if prices is not None:
+                    okx_btc, okx_eth, cb_btc = prices
+                    for alert in check_spread(okx_btc, cb_btc):
+                        await send_telegram(alert, silent=False)
+                    for alert in await check_adjusted_tvl(session, okx_btc, okx_eth):
+                        await send_telegram(alert, silent=False)
+
+                for alert in check_silence():
                     await send_telegram(alert, silent=False)
 
                 today = now_warsaw.date()
-                current_hour = now_warsaw.hour
-
-                if current_hour in REPORT_HOURS:
-                    report_key = (today, current_hour)
-                    if report_key not in SENT_REPORT_HOURS:
-                        report_msg = (
-                            "🟢 <b>[STATUS] Bot działa poprawnie.</b>\n"
-                            "Monitoring OKX i rezerw jest aktywny."
-                        )
-                        await send_telegram(report_msg, silent=True)
-                        SENT_REPORT_HOURS.add(report_key)
-
-                        old_keys = {k for k in SENT_REPORT_HOURS if k[0] < today}
-                        SENT_REPORT_HOURS.difference_update(old_keys)
-
+                hour = now_warsaw.hour
+                if hour in REPORT_HOURS and (today, hour) not in SENT_REPORT_HOURS:
+                    await send_telegram(
+                        "🟢 <b>[STATUS] 4 czujniki OKX działają.</b>\n"
+                        "TVL skorygowany, rozjazd BTC >10 min, status OKX, cisza >15 min.",
+                        silent=True,
+                    )
+                    SENT_REPORT_HOURS.add((today, hour))
+                    SENT_REPORT_HOURS.difference_update({k for k in SENT_REPORT_HOURS if k[0] < today})
             except Exception as e:
-                log.error(f"Unexpected error in monitor loop: {e}")
+                log.error(f"Loop error: {e}")
 
             await asyncio.sleep(CHECK_INTERVAL)
 
@@ -223,28 +284,3 @@ def create_web_app() -> web.Application:
 
 async def main():
     startup_msg = (
-        "👋 <b>OKX Monitor uruchomiony</b>\n"
-        "Sprawdzam co 2 minuty:\n"
-        "• Status systemu OKX (przerwy techniczne)\n"
-        "• Rezerwy on-chain via DefiLlama\n\n"
-        "Raporty statusowe: 02:00,04:00,06:00,08:00,10:00,12:00,14:00,16:00,18:00,20:00,22:00,24:00 czasu PL (ciche).\n"
-        "Alerty krytyczne wysyłane z dźwiękiem."
-    )
-    await send_telegram(startup_msg, silent=True)
-
-    port = int(os.environ.get("PORT", 8080))
-    app = create_web_app()
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    log.info(f"Web server started on port {port}")
-
-    await monitor_loop()
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        log.info("Bot stopped by user.")
