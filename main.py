@@ -1,6 +1,9 @@
 import os
+import hmac
 import time
+import base64
 import asyncio
+import hashlib
 import logging
 import datetime
 import zoneinfo
@@ -16,6 +19,10 @@ log = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+OKX_API_KEY = os.environ.get("OKX_API_KEY")
+OKX_SECRET_KEY = os.environ.get("OKX_SECRET_KEY")
+OKX_PASSPHRASE = os.environ.get("OKX_PASSPHRASE")
+
 
 CHECK_INTERVAL = 120
 
@@ -126,16 +133,38 @@ async def check_okx_status(session: aiohttp.ClientSession) -> list[str]:
     return alerts
 
 
+def _okx_auth_headers(request_path: str) -> dict[str, str]:
+    if not OKX_API_KEY or not OKX_SECRET_KEY or not OKX_PASSPHRASE:
+        return {}
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    prehash = f"{ts}GET{request_path}"
+    sign = base64.b64encode(
+        hmac.new(OKX_SECRET_KEY.encode("utf-8"), prehash.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("utf-8")
+    return {
+        "OK-ACCESS-KEY": OKX_API_KEY,
+        "OK-ACCESS-SIGN": sign,
+        "OK-ACCESS-TIMESTAMP": ts,
+        "OK-ACCESS-PASSPHRASE": OKX_PASSPHRASE,
+    }
+
+
 async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
     alerts = []
+    headers = _okx_auth_headers("/api/v5/asset/currencies")
+    if not headers:
+        log.warning("Brak kluczy OKX API.")
+        return alerts
+
     try:
-        async with session.get(OKX_CURRENCIES_URL, timeout=10) as resp:
+        async with session.get(OKX_CURRENCIES_URL, headers=headers, timeout=10) as resp:
             if resp.status != 200:
+                log.warning(f"OKX currencies HTTP {resp.status}")
                 return alerts
             data = await resp.json()
 
             if data.get("code") != "0":
-                log.warning(f"OKX currencies API returned code {data.get('code')}: {data.get('msg')}")
+                log.warning(f"OKX currencies API error {data.get('code')}: {data.get('msg')}")
                 return alerts
 
             LAST_OK_TS["withdrawals"] = time.time()
@@ -165,6 +194,7 @@ async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
         log.error(f"OKX withdrawals check error: {e}")
 
     return alerts
+
 async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
     try:
         async with session.get(OKX_BTC_URL, timeout=10) as r1:
