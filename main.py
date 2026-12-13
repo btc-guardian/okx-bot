@@ -27,7 +27,7 @@ OKX_PASSPHRASE = os.environ.get("OKX_PASSPHRASE")
 CHECK_INTERVAL = 120
 
 OKX_STATUS_URL = "".join(["https://", "www.", "okx.com", "/api/v5/system/status"])
-OKX_CURRENCIES_URL = "".join(["https://", "www.", "okx.com", "/api/v5/asset/currencies"])
+OKX_CURRENCIES_URL = "".join(["https://", "eea.", "okx.com", "/api/v5/asset/currencies"])
 OKX_BTC_URL = "".join(["https://", "www.", "okx.com", "/api/v5/market/ticker?instId=BTC-USDT"])
 OKX_ETH_URL = "".join(["https://", "www.", "okx.com", "/api/v5/market/ticker?instId=ETH-USDT"])
 COINBASE_BTC_URL = "".join(["https://", "api.", "coinbase.com", "/v2/prices/BTC-USD/spot"])
