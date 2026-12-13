@@ -156,7 +156,6 @@ async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
                             )
                             HALTED_NETWORKS_NOTIFIED.add(chain)
 
-            # Powiadomienie, jeśli wstrzymana wcześniej sieć wznowiła wypłaty
             resumed = HALTED_NETWORKS_NOTIFIED - currently_halted
             for chain in resumed:
                 alerts.append(f"✅ <b>WZNOWIONE WYPŁATY OKX:</b> {chain}")
@@ -270,7 +269,6 @@ async def check_adjusted_tvl(session: aiohttp.ClientSession, okx_btc: float, okx
 
 
 def check_silence() -> list[tuple[str, bool]]:
-    """Zwraca listę (wiadomość, czy_cicha). Wysyła alert tylko RAZ na incydent."""
     alerts = []
     now = time.time()
     for name, last_ts in LAST_OK_TS.items():
@@ -278,3 +276,7 @@ def check_silence() -> list[tuple[str, bool]]:
         if age >= STALE_SEC:
             if name not in SILENT_SOURCES_NOTIFIED:
                 mins = int(age // 60)
+                alerts.append((f"⚠️ <b>Cisza źródła „{name}” przez {mins} min</b> (brak nowych odczytów)", True))
+                SILENT_SOURCES_NOTIFIED.add(name)
+        else:
+            if name in SILENT_SOURCES_NOTIFIED:
