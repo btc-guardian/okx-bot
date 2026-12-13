@@ -159,7 +159,8 @@ async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
     try:
         async with session.get(OKX_CURRENCIES_URL, headers=headers, timeout=10) as resp:
             if resp.status != 200:
-                log.warning(f"OKX currencies HTTP {resp.status}")
+             log.warning(f"OKX currencies HTTP {resp.status}: {await resp.text()}")
+
                 return alerts
             data = await resp.json()
 
