@@ -19,12 +19,12 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 CHECK_INTERVAL = 120
 
-OKX_STATUS_URL = "https://okx.com"
-OKX_CURRENCIES_URL = "https://okx.com"
-OKX_BTC_URL = "https://okx.com"
-OKX_ETH_URL = "https://okx.com"
-COINBASE_BTC_URL = "https://coinbase.com"
-DEFILLAMA_URL = "https://llama.fi"
+OKX_STATUS_URL = "".join(["https://", "www.", "okx.com", "/api/v5/system/status"])
+OKX_CURRENCIES_URL = "".join(["https://", "www.", "okx.com", "/api/v5/asset/currencies"])
+OKX_BTC_URL = "".join(["https://", "www.", "okx.com", "/api/v5/market/ticker?instId=BTC-USDT"])
+OKX_ETH_URL = "".join(["https://", "www.", "okx.com", "/api/v5/market/ticker?instId=ETH-USDT"])
+COINBASE_BTC_URL = "".join(["https://", "api.", "coinbase.com", "/v2/prices/BTC-USD/spot"])
+DEFILLAMA_URL = "".join(["https://", "api.", "llama.fi", "/protocol/okx"])
 
 CRITICAL_NETWORKS = {
     "USDT": {"USDT-TRC20", "USDT-ERC20", "USDT-Arbitrum One", "USDT-Solana"},
@@ -68,7 +68,7 @@ async def send_telegram(text: str, silent: bool = True) -> bool:
         log.warning("Telegram token or chat ID not set.")
         return False
 
-    url = f"https://telegram.org{TELEGRAM_TOKEN}/sendMessage"
+    url = "".join(["https://", "api.telegram.org", "/bot", TELEGRAM_TOKEN, "/sendMessage"])
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
@@ -165,8 +165,6 @@ async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
         log.error(f"OKX withdrawals check error: {e}")
 
     return alerts
-
-
 async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
     try:
         async with session.get(OKX_BTC_URL, timeout=10) as r1:
@@ -280,3 +278,101 @@ def check_silence() -> list[tuple[str, bool]]:
                 SILENT_SOURCES_NOTIFIED.add(name)
         else:
             if name in SILENT_SOURCES_NOTIFIED:
+                alerts.append((f"✅ <b>Źródło „{name}” wróciło do normy</b>", True))
+                SILENT_SOURCES_NOTIFIED.remove(name)
+    return alerts
+
+
+async def monitor_loop():
+    now_init = time.time()
+    for name in ("status", "prices", "tvl", "withdrawals"):
+        LAST_OK_TS[name] = now_init
+
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                now_warsaw = datetime.datetime.now(WARSAW_TZ)
+
+                for alert in await check_okx_status(session):
+                    await send_telegram(alert, silent=False)
+
+                for alert in await check_okx_withdrawals(session):
+                    await send_telegram(alert, silent=False)
+
+                prices = await fetch_prices(session)
+                if prices is not None:
+                    okx_btc, okx_eth, cb_btc = prices
+                    for alert in check_spread(okx_btc, cb_btc):
+                        await send_telegram(alert, silent=False)
+                    for alert in await check_adjusted_tvl(session, okx_btc, okx_eth):
+                        await send_telegram(alert, silent=False)
+
+                for alert, is_silent in check_silence():
+                    await send_telegram(alert, silent=is_silent)
+
+                today = now_warsaw.date()
+                hour = now_warsaw.hour
+                if hour in REPORT_HOURS and (today, hour) not in SENT_REPORT_HOURS:
+                    now_ts = time.time()
+                    stale = [k for k, ts in LAST_OK_TS.items() if now_ts - ts >= STALE_SEC]
+                    if not stale:
+                        status_msg = (
+                            "🟢 <b>[STATUS] Wszystkie 4 źródła OKX działają.</b>\n"
+                            "Wypłaty (canWd), TVL skorygowany, rozjazd BTC, status OKX."
+                        )
+                    else:
+                        status_msg = (
+                            f"🟡 <b>[STATUS] Częściowy problem ze źródłami:</b> {', '.join(stale)}\n"
+                            "Pozostałe czujniki OKX działają poprawnie."
+                        )
+                    await send_telegram(status_msg, silent=True)
+                    SENT_REPORT_HOURS.add((today, hour))
+                    SENT_REPORT_HOURS.difference_update({k for k in SENT_REPORT_HOURS if k[0] < today})
+            except Exception as e:
+                log.error(f"Loop error: {e}")
+
+            await asyncio.sleep(CHECK_INTERVAL)
+
+
+async def handle_root(request):
+    return web.Response(text="OKX Monitor Bot is running.")
+
+
+async def handle_health(request):
+    return web.json_response({"status": "ok", "timestamp": time.time()})
+
+
+def create_web_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/", handle_root)
+    app.router.add_get("/health", handle_health)
+    return app
+
+
+async def main():
+    startup_msg = (
+        "👋 <b>OKX Monitor v3 uruchomiony</b>\n"
+        "• Blokada wypłat OKX (USDT, USDC, BTC, ETH)\n"
+        "• Skorygowany odpływ TVL (-5% / 6 h, -10% / 24 h)\n"
+        "• Rozjazd BTC OKX vs Coinbase (>0,4% przez >10 min)\n"
+        "• Status systemu OKX i cisza źródeł (>15 min)\n\n"
+        "Ciche raporty: co 2 godziny (czas PL)."
+    )
+    await send_telegram(startup_msg, silent=True)
+
+    port = int(os.environ.get("PORT", 8080))
+    app = create_web_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info(f"Web server started on port {port}")
+
+    await monitor_loop()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Bot stopped.")
