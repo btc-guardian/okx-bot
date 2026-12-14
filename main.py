@@ -302,7 +302,7 @@ async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
         log.error(f"OKX withdrawals check error: {e}")
 
     return alerts
-    async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
+async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
     try:
         async with session.get(OKX_BTC_URL, timeout=10) as r1:
             if r1.status != 200:
