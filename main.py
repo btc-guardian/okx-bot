@@ -1,5 +1,6 @@
 import os
 import hmac
+import json
 import time
 import base64
 import asyncio
@@ -22,9 +23,10 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 OKX_API_KEY = os.environ.get("OKX_API_KEY")
 OKX_SECRET_KEY = os.environ.get("OKX_SECRET_KEY")
 OKX_PASSPHRASE = os.environ.get("OKX_PASSPHRASE")
-
+STATE_FILE = os.environ.get("STATE_FILE", "okx_monitor_state.json")
 
 CHECK_INTERVAL = 120
+WD_DEBOUNCE_SAMPLES = 2
 
 OKX_STATUS_URL = "".join(["https://", "www.", "okx.com", "/api/v5/system/status"])
 OKX_CURRENCIES_URL = "".join(["https://", "eea.", "okx.com", "/api/v5/asset/currencies"])
@@ -50,7 +52,7 @@ STALE_SEC = 900
 
 REPORT_HOURS = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22}
 WARSAW_TZ = zoneinfo.ZoneInfo("Europe/Warsaw")
-IGNORE_TITLES = []
+IGNORE_TITLES: list[str] = []
 
 TVL_SAMPLES: list[tuple[float, float, float, float]] = []
 SENT_ALERT_KEYS: set[str] = set()
@@ -59,13 +61,82 @@ SENT_REPORT_HOURS: set[tuple[datetime.date, int]] = set()
 SPREAD_START_TS: float | None = None
 LAST_OK_TS: dict[str, float] = {}
 SILENT_SOURCES_NOTIFIED: set[str] = set()
-HALTED_NETWORKS_NOTIFIED: set[str] = set()
+
+# Stan wypłat: klucze w formacie "CCY|CHAIN"
+HALTED_NETWORKS: set[str] = set()
+HALTED_SINCE_TS: dict[str, float] = {}
+WD_PENDING_STATE: dict[str, bool] = {}
+WD_PENDING_COUNT: dict[str, int] = {}
+
+
+def _format_duration(seconds: float) -> str:
+    mins = max(1, int(seconds // 60))
+    if mins < 60:
+        return f"{mins} min"
+    hours = mins // 60
+    rem_mins = mins % 60
+    return f"{hours} h {rem_mins} min" if rem_mins else f"{hours} h"
+
+
+def save_state() -> None:
+    payload = {
+        "tvl_samples": TVL_SAMPLES[-1500:],
+        "alert_cooldowns": {k: v for k, v in ALERT_COOLDOWNS.items() if time.time() - v < 7 * 86400},
+        "halted_networks": sorted(HALTED_NETWORKS),
+        "halted_since_ts": HALTED_SINCE_TS,
+    }
+    tmp_path = f"{STATE_FILE}.tmp"
+    try:
+        parent = os.path.dirname(STATE_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as e:
+        log.error(f"State save error: {e}")
+
+
+def load_state() -> None:
+    global TVL_SAMPLES, ALERT_COOLDOWNS, HALTED_NETWORKS, HALTED_SINCE_TS
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        raw_samples = data.get("tvl_samples", [])
+        TVL_SAMPLES = [
+            (float(s[0]), float(s[1]), float(s[2]), float(s[3]))
+            for s in raw_samples
+            if isinstance(s, (list, tuple)) and len(s) == 4 and now - float(s[0]) <= 25 * 3600
+        ]
+        raw_cd = data.get("alert_cooldowns", {})
+        ALERT_COOLDOWNS = {
+            str(k): float(v)
+            for k, v in raw_cd.items()
+            if isinstance(v, (int, float)) and now - float(v) < 7 * 86400
+        }
+        halted = data.get("halted_networks", [])
+        HALTED_NETWORKS = {str(x) for x in halted if isinstance(x, str)}
+        raw_since = data.get("halted_since_ts", {})
+        HALTED_SINCE_TS = {
+            str(k): float(v)
+            for k, v in raw_since.items()
+            if str(k) in HALTED_NETWORKS and isinstance(v, (int, float))
+        }
+        for key in HALTED_NETWORKS:
+            HALTED_SINCE_TS.setdefault(key, now)
+        log.info(f"Loaded state from {STATE_FILE}: {len(TVL_SAMPLES)} TVL samples, {len(HALTED_NETWORKS)} halted.")
+    except Exception as e:
+        log.error(f"State load error: {e}")
 
 
 def cooled(key: str, sec: int = 1800) -> bool:
     now = time.time()
     if now - ALERT_COOLDOWNS.get(key, 0.0) >= sec:
         ALERT_COOLDOWNS[key] = now
+        save_state()
         return True
     return False
 
@@ -159,45 +230,79 @@ async def check_okx_withdrawals(session: aiohttp.ClientSession) -> list[str]:
     try:
         async with session.get(OKX_CURRENCIES_URL, headers=headers, timeout=10) as resp:
             if resp.status != 200:
-                            err_txt = await resp.text()
-                            log.warning(f"OKX currencies HTTP {resp.status}: {err_txt}")
-                            return alerts
+                err_txt = await resp.text()
+                log.warning(f"OKX currencies HTTP {resp.status}: {err_txt}")
+                return alerts
 
             data = await resp.json()
-
             if data.get("code") != "0":
                 log.warning(f"OKX currencies API error {data.get('code')}: {data.get('msg')}")
                 return alerts
 
-            LAST_OK_TS["withdrawals"] = time.time()
-            currently_halted = set()
+            now = time.time()
+            LAST_OK_TS["withdrawals"] = now
+            observed_can_wd: dict[str, bool] = {}
 
             for item in data.get("data", []):
                 ccy = item.get("ccy", "")
                 chain = item.get("chain", "")
-                can_wd = item.get("canWd", True)
-
+                can_wd = bool(item.get("canWd", True))
                 if ccy in CRITICAL_NETWORKS and chain in CRITICAL_NETWORKS[ccy]:
-                    if not can_wd:
-                        currently_halted.add(chain)
-                        if chain not in HALTED_NETWORKS_NOTIFIED:
-                            alerts.append(
-                                f"🚨 <b>WSTRZYMANE WYPŁATY OKX: {ccy}</b>\n"
-                                f"Sieć: <b>{chain}</b> (canWd = false)"
-                            )
-                            HALTED_NETWORKS_NOTIFIED.add(chain)
+                    pair_key = f"{ccy}|{chain}"
+                    observed_can_wd[pair_key] = can_wd
 
-            resumed = HALTED_NETWORKS_NOTIFIED - currently_halted
-            for chain in resumed:
-                alerts.append(f"✅ <b>WZNOWIONE WYPŁATY OKX:</b> {chain}")
-                HALTED_NETWORKS_NOTIFIED.remove(chain)
+            state_changed = False
+
+            for pair_key, can_wd in observed_can_wd.items():
+                ccy, chain = pair_key.split("|", 1)
+                is_currently_halted = pair_key in HALTED_NETWORKS
+                target_halted = not can_wd
+
+                if target_halted == is_currently_halted:
+                    WD_PENDING_STATE.pop(pair_key, None)
+                    WD_PENDING_COUNT.pop(pair_key, None)
+                    continue
+
+                if WD_PENDING_STATE.get(pair_key) == target_halted:
+                    WD_PENDING_COUNT[pair_key] = WD_PENDING_COUNT.get(pair_key, 0) + 1
+                else:
+                    WD_PENDING_STATE[pair_key] = target_halted
+                    WD_PENDING_COUNT[pair_key] = 1
+
+                if WD_PENDING_COUNT[pair_key] >= WD_DEBOUNCE_SAMPLES:
+                    WD_PENDING_STATE.pop(pair_key, None)
+                    WD_PENDING_COUNT.pop(pair_key, None)
+
+                    if target_halted:
+                        HALTED_NETWORKS.add(pair_key)
+                        HALTED_SINCE_TS[pair_key] = now
+                        state_changed = True
+                        alerts.append(
+                            f"🚨 <b>WSTRZYMANE WYPŁATY OKX: {ccy}</b>\n"
+                            f"Sieć: <b>{chain}</b> (canWd = false)"
+                        )
+                    else:
+                        started_ts = HALTED_SINCE_TS.pop(pair_key, None)
+                        HALTED_NETWORKS.discard(pair_key)
+                        state_changed = True
+                        dur_line = (
+                            f"\nCzas blokady: <b>{_format_duration(now - started_ts)}</b>"
+                            if started_ts is not None
+                            else ""
+                        )
+                        alerts.append(
+                            f"✅ <b>WZNOWIONE WYPŁATY OKX: {ccy}</b>\n"
+                            f"Sieć: <b>{chain}</b>{dur_line}"
+                        )
+
+            if state_changed:
+                save_state()
 
     except Exception as e:
         log.error(f"OKX withdrawals check error: {e}")
 
     return alerts
-
-async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
+    async def fetch_prices(session: aiohttp.ClientSession) -> tuple[float, float, float] | None:
     try:
         async with session.get(OKX_BTC_URL, timeout=10) as r1:
             if r1.status != 200:
@@ -274,6 +379,7 @@ async def check_adjusted_tvl(session: aiohttp.ClientSession, okx_btc: float, okx
             sample = (now, tvl_usd, okx_btc, okx_eth)
             TVL_SAMPLES.append(sample)
             TVL_SAMPLES[:] = [s for s in TVL_SAMPLES if now - s[0] <= 25 * 3600]
+            save_state()
 
             ref_6h = next((s for s in TVL_SAMPLES if now - s[0] >= 6 * 3600), None)
             if ref_6h:
@@ -382,9 +488,12 @@ def create_web_app() -> web.Application:
 
 
 async def main():
+    load_state()
+    save_state()
+
     startup_msg = (
-        "👋 <b>OKX Monitor v3 uruchomiony</b>\n"
-        "• Blokada wypłat OKX (USDT, USDC, BTC, ETH)\n"
+        "👋 <b>OKX Monitor v3.1 uruchomiony</b>\n"
+        "• Blokada wypłat OKX (debounce 2x, czas trwania)\n"
         "• Skorygowany odpływ TVL (-5% / 6 h, -10% / 24 h)\n"
         "• Rozjazd BTC OKX vs Coinbase (>0,4% przez >10 min)\n"
         "• Status systemu OKX i cisza źródeł (>15 min)\n\n"
